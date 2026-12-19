@@ -1,6 +1,6 @@
 // NS TEAM — Together We Work
 // Single-file Cloudflare Worker: backend + user panel + admin panel.
-// Bindings: DB (D1), HUB (Durable Object, SQLite-backed, WebSocket Hibernation), BACKUPS (R2)
+// Bindings: DB (D1), HUB (Durable Object, SQLite-backed, WebSocket Hibernation)
 // Secrets: BOT_TOKEN, TG_WEBHOOK_SECRET, SECRETS_KEY   Vars: MAIN_ADMIN_ID, BOT_USERNAME
 import { DurableObject } from "cloudflare:workers";
 
@@ -422,13 +422,7 @@ async function makeBackup(env, kind) {
   const schema = (await all(env, "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name NOT IN ('api_secrets','user_sessions','login_codes','rate_limits')")).map((s) => s.sql);
   const now = new Date();
   const doc = JSON.stringify({ format: "nsteam-backup", schema_version: SCHEMA_VERSION, created_at: now.toISOString(), consistent, schema, tables });
-  const key = "backups/nsteam-" + now.toISOString().replace(/[-:]/g, "").replace(/\..+/, "").replace("T", "-") + "-" + kind + ".json";
-  await env.BACKUPS.put(key, doc, { httpMetadata: { contentType: "application/json" }, customMetadata: { kind, created: now.toISOString() } });
-  return { key, doc, size: doc.length };
-}
-async function listBackups(env) {
-  const l = await env.BACKUPS.list({ prefix: "backups/", limit: 500, include: ["customMetadata"] });
-  return l.objects.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded, kind: (o.customMetadata && o.customMetadata.kind) || "" })).sort((a, b) => (a.key < b.key ? 1 : -1));
+  return { doc, size: doc.length };
 }
 async function validateBackup(env, data) {
   if (!data || data.format !== "nsteam-backup") return "Not an NS TEAM backup file";
@@ -459,22 +453,16 @@ async function verifyDb(env, data) {
 }
 async function restoreBackup(env, data) {
   const bad = await validateBackup(env, data); if (bad) return { error: bad };
-  const pre = await makeBackup(env, "pre-restore"); // 1) safety copy of the current database
+  const pre = await makeBackup(env, "pre-restore"); // 1) in-memory safety copy of the current database
   try {
     await applyBackup(env, data);
     const v = await verifyDb(env, data); if (v) throw new Error(v);
   } catch (e) {
     try { await applyBackup(env, JSON.parse(pre.doc)); } catch {}
-    return { error: "Restore failed and was rolled back: " + e.message, pre_restore: pre.key };
+    return { error: "Restore failed and was rolled back: " + e.message, safety_copy: "in-memory" };
   }
-  return { ok: true, pre_restore: pre.key };
+  return { ok: true, safety_copy: "in-memory" };
 }
-async function autoBackup(env) {
-  await makeBackup(env, "auto");
-  const autos = (await listBackups(env)).filter((b) => b.kind === "auto");
-  for (const b of autos.slice(30)) await env.BACKUPS.delete(b.key);
-}
-
 /* ───────────── admin API ───────────── */
 const rangeMs = (from, to) => [Date.parse(from + "T00:00:00+06:00"), Date.parse(to + "T23:59:59.999+06:00")];
 const DAYX = "strftime('%Y-%m-%d',(created_at+21600000)/1000,'unixepoch')";
@@ -685,32 +673,26 @@ async function adminApi(req, env, ctx, p) {
   if (p === "/admin/api/admins/delete" && m === "POST") { if ((f = mainOnly())) return f; const b = await body(req) || {}; await env.DB.batch([q(env, "DELETE FROM admin_permissions WHERE admin_id=?", +b.id), q(env, "DELETE FROM admin_users WHERE id=?", +b.id)]); await log("delete_subadmin", b.id, ""); return J({ ok: true }); }
   if (p === "/admin/api/logs") { if ((f = mainOnly())) return f; return J({ rows: await all(env, "SELECT l.action,l.target,l.details,l.ip,l.created_at,u.name FROM admin_activity_logs l JOIN users u ON u.id=l.admin_user_id ORDER BY l.id DESC LIMIT 200") }); }
 
-  // backups: main admin only
+  // Device-only backup export and restore; no cloud object storage.
   if (p.startsWith("/admin/api/backup")) {
     if ((f = mainOnly())) return f;
-    if (p === "/admin/api/backups") return J({ rows: await listBackups(env), auto: (await settings(env)).auto_backup !== "0" });
-    if (p === "/admin/api/backup/create" && m === "POST") { const r = await makeBackup(env, "manual"); await log("create_backup", r.key, r.size + " bytes"); return J({ ok: true, key: r.key, size: r.size }); }
-    if (p === "/admin/api/backup/export") { // create + download straight to the admin's phone/computer
-      const r = await makeBackup(env, "manual"); await log("export_backup", r.key, r.size + " bytes");
-      return new Response(r.doc, { headers: { "content-type": "application/json", "content-disposition": 'attachment; filename="' + r.key.split("/").pop() + '"', "cache-control": "no-store", ...SEC } });
+    if (p === "/admin/api/backup/export") {
+      const r = await makeBackup(env, "manual");
+      await log("export_backup", "device-download", r.size + " bytes");
+      const filename = "nsteam-backup-" + new Date().toISOString().replace(/[:.]/g, "-") + ".json";
+      return new Response(r.doc, { headers: { "content-type": "application/json", "content-disposition": 'attachment; filename="' + filename + '"', "cache-control": "no-store", ...SEC } });
     }
-    if (p === "/admin/api/backup/download") {
-      const key = sp.get("key") || ""; if (!/^backups\/[\w.-]+\.json$/.test(key)) return J({ error: "bad_key" }, 400);
-      const o = await env.BACKUPS.get(key); if (!o) return notFound(); await log("download_backup", key, "");
-      return new Response(o.body, { headers: { "content-type": "application/json", "content-length": String(o.size), "content-disposition": 'attachment; filename="' + key.split("/").pop() + '"', "cache-control": "no-store", ...SEC } });
-    }
-    if (p === "/admin/api/backup/delete" && m === "POST") { const b = await body(req) || {}; if (!/^backups\/[\w.-]+\.json$/.test(b.key || "")) return J({ error: "bad_key" }, 400); await env.BACKUPS.delete(b.key); await log("delete_backup", b.key, ""); return J({ ok: true }); }
-    if (p === "/admin/api/backup/auto" && m === "POST") { const b = await body(req) || {}; await run(env, "INSERT INTO settings(key,value) VALUES('auto_backup',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", b.on ? "1" : "0"); await log("auto_backup", "", b.on); return J({ ok: true }); }
     if (p === "/admin/api/backup/restore" && m === "POST") {
       const raw = await req.text(); if (raw.length > 40_000_000) return J({ error: "too_large" }, 413);
       let b; try { b = JSON.parse(raw); } catch { return J({ error: "bad_json" }, 400); }
-      let data = b.data;
-      if (b.key) { if (!/^backups\/[\w.-]+\.json$/.test(b.key)) return J({ error: "bad_key" }, 400); const o = await env.BACKUPS.get(b.key); if (!o) return J({ error: "not_found" }, 404); data = JSON.parse(await o.text()); }
+      const data = b.data;
       const bad = await validateBackup(env, data); if (bad) return J({ error: bad }, 400);
       if (b.validate_only) return J({ ok: true, validated: true, created_at: data.created_at });
       if (b.confirm !== "RESTORE") return J({ error: "confirm_required" }, 400);
-      await log("restore_backup_start", b.key || "uploaded", "");
-      const r = await restoreBackup(env, data); try { await log("restore_backup_" + (r.ok ? "done" : "failed"), b.key || "uploaded", r.error || ""); } catch {} return J(r, r.error ? 500 : 200);
+      await log("restore_backup_start", "uploaded", "");
+      const r = await restoreBackup(env, data);
+      try { await log("restore_backup_" + (r.ok ? "done" : "failed"), "uploaded", r.error || ""); } catch {}
+      return J(r, r.error ? 500 : 200);
     }
   }
   return notFound();
@@ -740,7 +722,6 @@ export class Hub extends DurableObject {
 /* ───────────── cron ───────────── */
 async function cron(ev, env, ctx) {
   if (ev.cron === "0 20 * * *") { // 02:00 Asia/Dhaka
-    if ((await settings(env)).auto_backup !== "0") await autoBackup(env);
     const keepFrom = addDays(dhakaDay(), -7), now = Date.now();
     await env.DB.batch([
       q(env, "DELETE FROM traffic_records WHERE day<?", keepFrom), // only traffic older than 7 days; users, balances, transactions, referrals, withdrawals, services, numbers and admin logs are kept
@@ -773,7 +754,6 @@ async function route(req, env, ctx) {
   const url = new URL(req.url), p = url.pathname;
   if (p === "/tg/" + env.TG_WEBHOOK_SECRET && req.method === "POST") return tgHook(req, env, ctx);
   if (p === "/ws") return wsUpgrade(req, env);
-  if (p === "/logo.png") { const o = await env.BACKUPS.get("assets/logo.png"); return o ? new Response(o.body, { headers: { "content-type": "image/png", "cache-control": "public, max-age=3600", ...SEC } }) : notFound(); }
   let mt; if ((mt = p.match(/^\/api\/ingest\/(\d+)$/))) return ingest(req, env, ctx, +mt[1]);
   if (p.startsWith("/api/")) return userApi(req, env, ctx, p);
   if (p === "/admin" || p === "/admin/") { const u = await auth(req, env); return (await adminOf(env, u)) ? htmlPage("NS TEAM Admin", adminClient, url.host) : notFound(); }
@@ -1050,12 +1030,7 @@ function adminClient() {
     return T(["Name", "TG ID", "Active", "Permissions", ""], d.rows.map((a) => [esc(a.name), a.tg_id, a.active ? "yes" : "no", esc(a.perms.join(", ")), '<button class="btn sm alt" data-a="adedit" data-t="' + a.tg_id + '" data-p="' + esc(a.perms.join(",")) + '">Edit</button> <button class="btn sm bad" data-a="addel" data-id="' + a.id + '">Remove</button>'])) +
       '<h3>Add / edit sub-admin</h3><div class="card w">' + inp("stg", "Telegram User ID (must have started the bot)") + d.all_perms.map((p) => '<label><input type="checkbox" style="width:auto" class="sp" value="' + p + '"> ' + p + "</label><br>").join("") + '<div class="err" id="err"></div><button class="btn full" data-a="adsave">Save sub-admin</button></div><p class="mut">Sub-admins can never edit their own permissions, manage admins, access backups or view activity logs.</p>';
   };
-  V.backups = async () => {
-    const d = await api("/admin/api/backups");
-    return '<div class="card w"><b>Backups (private R2 storage)</b><p class="mut">Secrets (API credentials, bot token), sessions and login codes are never included.</p><button class="btn full" data-a="bcreate">Create Backup</button><a class="btn alt full" style="margin-top:8px" href="/admin/api/backup/export" download>⬇ Create &amp; download to this device</a><label style="margin-top:10px"><input type="checkbox" style="width:auto" id="bauto"' + (d.auto ? " checked" : "") + '> Automatic daily backup (02:00 Asia/Dhaka)</label></div>' +
-      T(["File", "Type", "Size", "Date", ""], d.rows.map((b) => [esc(b.key.split("/").pop()), esc(b.kind), kb(b.size), when(Date.parse(b.uploaded)), '<a class="btn sm" href="/admin/api/backup/download?key=' + encodeURIComponent(b.key) + '" download>Download</a> <button class="btn sm alt" data-a="brestore" data-k="' + esc(b.key) + '">Restore</button> <button class="btn sm bad" data-a="bdel" data-k="' + esc(b.key) + '">Delete</button>'])) +
-      '<h3>Restore from a file on this device</h3><div class="card w"><input id="bfile" type="file" accept=".json,application/json"><div class="err" id="err"></div><button class="btn full bad" data-a="brestorefile">Validate &amp; restore</button><p class="mut">Before restoring, a safety backup of the current database is made automatically; the file is validated; you must type RESTORE to confirm; integrity is verified afterwards.</p></div>';
-  };
+  V.backups = async () => '<div class="card w"><b>Device backup</b><p class="mut">Cloud storage and automatic backups are disabled. Download the JSON backup to your device and keep it somewhere safe. Secrets, sessions and login codes are not included.</p><a class="btn full" href="/admin/api/backup/export" download>⬇ Create &amp; download backup</a><h3>Restore from a file on this device</h3><input id="bfile" type="file" accept=".json,application/json"><div class="err" id="err"></div><button class="btn full bad" data-a="brestorefile">Validate &amp; restore</button><p class="mut">A temporary safety copy is held in memory during restore. Keep a separate backup file on your device.</p></div>';
   V.logs = async () => { const d = await api("/admin/api/logs"); return T(["Time", "Admin", "Action", "Target", "Details", "IP"], d.rows.map((r) => [when(r.created_at), esc(r.name), esc(r.action), esc(r.target), esc(r.details), esc(r.ip)])); };
 
   async function show() { shell('<div class="mut">Loading…</div>'); try { const h = await V[S.tab](); $("#view").innerHTML = h; } catch (e) { $("#view").innerHTML = '<div class="card w err">' + esc(e.message) + "</div>"; } }
@@ -1114,12 +1089,8 @@ function adminClient() {
     adsave: async () => { try { await api("/admin/api/admins", { tg_id: val("stg"), perms: [...document.querySelectorAll(".sp:checked")].map((x) => x.value) }); show(); } catch (e) { fail(e); } },
     adedit: (el) => { $("#stg").value = el.dataset.t; const ps = el.dataset.p.split(","); document.querySelectorAll(".sp").forEach((x) => (x.checked = ps.includes(x.value))); $("#stg").scrollIntoView(); },
     addel: async (el) => { if (!confirm("Remove this sub-admin?")) return; try { await api("/admin/api/admins/delete", { id: +el.dataset.id }); show(); } catch (e) { toast(e.message); } },
-    bcreate: async (el) => { el.disabled = true; try { const r = await api("/admin/api/backup/create", {}); toast("Backup created (" + kb(r.size) + ")"); show(); } catch (e) { toast(e.message); el.disabled = false; } },
-    bdel: async (el) => { if (!confirm("Delete this backup file?")) return; try { await api("/admin/api/backup/delete", { key: el.dataset.k }); show(); } catch (e) { toast(e.message); } },
-    brestore: async (el) => { try { const k = el.dataset.k; await api("/admin/api/backup/restore", { key: k, validate_only: true }); if (prompt("This REPLACES the current database (a safety backup is made first). Type RESTORE to confirm.") !== "RESTORE") return; toast("Restoring… please wait"); const r = await api("/admin/api/backup/restore", { key: k, confirm: "RESTORE" }); toast("Restored. Safety backup: " + r.pre_restore.split("/").pop()); setTimeout(() => location.reload(), 2500); } catch (e) { toast(e.message); } },
-    brestorefile: async () => { try { const data = JSON.parse(await fileText($("#bfile"))); await api("/admin/api/backup/restore", { data, validate_only: true }); if (prompt("File is valid. This REPLACES the current database (a safety backup is made first). Type RESTORE to confirm.") !== "RESTORE") return; toast("Restoring… please wait"); const r = await api("/admin/api/backup/restore", { data, confirm: "RESTORE" }); toast("Restored. Safety backup: " + r.pre_restore.split("/").pop()); setTimeout(() => location.reload(), 2500); } catch (e) { fail(e); } },
+    brestorefile: async () => { try { const data = JSON.parse(await fileText($("#bfile"))); await api("/admin/api/backup/restore", { data, validate_only: true }); if (prompt("This REPLACES the current database. Type RESTORE to confirm.") !== "RESTORE") return; toast("Restoring… please wait"); const r = await api("/admin/api/backup/restore", { data, confirm: "RESTORE" }); toast(r.ok ? "Restored successfully" : r.error); if (r.ok) setTimeout(() => location.reload(), 2500); } catch (e) { fail(e); } },
   };
   document.addEventListener("click", (e) => { const el = e.target.closest("[data-a]"); if (!el || !A[el.dataset.a]) return; e.preventDefault(); A[el.dataset.a](el, e); });
-  document.addEventListener("change", async (e) => { if (e.target.id === "bauto") { try { await api("/admin/api/backup/auto", { on: e.target.checked }); toast("Saved"); } catch (x) { toast(x.message); } } });
   (async function () { try { const w = await api("/admin/api/whoami"); S.csrf = w.csrf; S.main = w.main; S.perms = w.perms; show(); } catch { location.replace("/"); } })();
 }
