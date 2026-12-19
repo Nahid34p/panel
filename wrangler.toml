@@ -1,0 +1,43 @@
+name = "nsteam"
+main = "worker.js"
+compatibility_date = "2025-11-01"
+workers_dev = false
+
+# Production domain (nsteam.site must be an active zone in your Cloudflare account)
+routes = [
+  { pattern = "nsteam.site", custom_domain = true },
+  { pattern = "www.nsteam.site", custom_domain = true }
+]
+
+[vars]
+MAIN_ADMIN_ID = "REPLACE_WITH_YOUR_TELEGRAM_USER_ID"
+BOT_USERNAME  = "REPLACE_WITH_BOT_USERNAME_WITHOUT_@"
+
+# Cloudflare D1
+[[d1_databases]]
+binding = "DB"
+database_name = "nsteam-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Private R2 bucket for backups (+ assets/logo.png). Never attach a public domain to it.
+[[r2_buckets]]
+binding = "BACKUPS"
+bucket_name = "nsteam-backups"
+
+# Durable Object (SQLite-backed, WebSocket Hibernation)
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
+
+# Cron: every minute = API polling + assignment expiry; 20:00 UTC = 02:00 Asia/Dhaka daily backup + 7-day traffic cleanup
+[triggers]
+crons = ["* * * * *", "0 20 * * *"]
+
+[observability]
+enabled = true
+
+# Secrets are NOT stored here. Set with:  wrangler secret put BOT_TOKEN | TG_WEBHOOK_SECRET | SECRETS_KEY
