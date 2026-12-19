@@ -1,4 +1,4 @@
-name = "nsteam"
+name = "panel"
 main = "worker.js"
 compatibility_date = "2025-11-01"
 workers_dev = false
@@ -6,18 +6,18 @@ workers_dev = false
 # Production domain (nsteam.site must be an active zone in your Cloudflare account)
 routes = [
   { pattern = "nsteam.site", custom_domain = true },
-  { pattern = "www.nsteam.site", custom_domain = true }
+  { pattern = "panel.nsteam.site", custom_domain = true }
 ]
 
 [vars]
-MAIN_ADMIN_ID = "REPLACE_WITH_YOUR_TELEGRAM_USER_ID"
-BOT_USERNAME  = "REPLACE_WITH_BOT_USERNAME_WITHOUT_@"
+MAIN_ADMIN_ID = "6603714501"
+BOT_USERNAME  = "Ns_Demo_bot"
 
 # Cloudflare D1
 [[d1_databases]]
 binding = "DB"
 database_name = "nsteam-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "e6af237d-500f-4b98-884a-93b7ed068aa9"
 
 # Private R2 bucket for backups (+ assets/logo.png). Never attach a public domain to it.
 [[r2_buckets]]
